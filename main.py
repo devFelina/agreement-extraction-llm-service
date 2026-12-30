@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import time
 import uuid
 import gc
@@ -34,6 +33,13 @@ from pydantic import BaseModel, Field
 from pypdf import PdfReader
 from pypdf.errors import FileNotDecryptedError, PdfReadError
 
+from job_store import (
+    init_db, db_get_by_idempotency, db_get_by_reference, db_insert_job,
+    db_fetch_next_queued_job, db_mark_completed, db_mark_failed,
+    db_delete_job, db_get_health_metrics, db_cleanup_expired_jobs,
+)
+from agreement_store import init_agreements_db, list_agreements, save_agreement
+
 try:
     import pymupdf as fitz  # Clean import without deprecation warning
 except ImportError:
@@ -60,7 +66,6 @@ logger = logging.getLogger("amp_extraction")
 # ==========================================================
 MODEL_NAME = os.getenv("MODEL_NAME", "qwen2.5:7b")
 MODEL_VERSION = os.getenv("MODEL_VERSION", "1.1.0-qwen2.5-7b")
-DB_PATH = os.getenv("DB_PATH", "extractions_queue.db")
 STORAGE_DIR = os.getenv("TEMP_STORAGE_DIR", "temp_uploads")
 
 # REQ-DOC-02 & REQ-DOC-03 Limits
@@ -146,174 +151,6 @@ class WarningItemSchema(BaseModel):
 
 class BatchStatusRequest(BaseModel):
     references: List[str] = Field(..., max_length=100)
-
-
-# ==========================================================
-# PERSISTENT SQLITE JOB STORE (REQ-OPS-02, REQ-API-06, REQ-API-08)
-# ==========================================================
-def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS extraction_jobs (
-                reference TEXT PRIMARY KEY,
-                idempotency_key TEXT UNIQUE,
-                file_sha256 TEXT NOT NULL,
-                file_ext TEXT NOT NULL,
-                file_path TEXT,
-                schema_version TEXT NOT NULL DEFAULT '1.0',
-                priority TEXT NOT NULL DEFAULT 'interactive',
-                status TEXT NOT NULL DEFAULT 'queued',
-                received_at TEXT NOT NULL,
-                completed_at REAL,
-                result_json TEXT,
-                error_json TEXT
-            )
-            """
-        )
-        conn.commit()
-
-
-def db_get_by_idempotency(idem_key: str) -> Optional[Dict[str, Any]]:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM extraction_jobs WHERE idempotency_key = ?", (idem_key,)
-        ).fetchone()
-        return dict(row) if row else None
-
-
-def db_get_by_reference(ref: str) -> Optional[Dict[str, Any]]:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM extraction_jobs WHERE reference = ?", (ref,)
-        ).fetchone()
-        return dict(row) if row else None
-
-
-def db_insert_job(
-    reference: str,
-    idempotency_key: Optional[str],
-    file_sha256: str,
-    file_ext: str,
-    file_path: str,
-    schema_version: str,
-    priority: str,
-    received_at: str,
-):
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO extraction_jobs (
-                reference, idempotency_key, file_sha256, file_ext,
-                file_path, schema_version, priority, status, received_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)
-            """,
-            (
-                reference,
-                idempotency_key,
-                file_sha256,
-                file_ext,
-                file_path,
-                schema_version,
-                priority,
-                received_at,
-            ),
-        )
-        conn.commit()
-
-
-def db_fetch_next_queued_job() -> Optional[Dict[str, Any]]:
-    """REQ-PERF-03: interactive jobs MUST go before bulk jobs."""
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            """
-            SELECT * FROM extraction_jobs
-            WHERE status = 'queued'
-            ORDER BY CASE WHEN priority = 'interactive' THEN 0 ELSE 1 END ASC,
-                     received_at ASC
-            LIMIT 1
-            """
-        ).fetchone()
-        if not row:
-            return None
-        job = dict(row)
-        conn.execute(
-            "UPDATE extraction_jobs SET status = 'processing' WHERE reference = ?",
-            (job["reference"],),
-        )
-        conn.commit()
-        return job
-
-
-def db_mark_completed(reference: str, result_dict: Dict[str, Any]):
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            UPDATE extraction_jobs
-            SET status = 'completed', completed_at = ?, result_json = ?, file_path = NULL
-            WHERE reference = ?
-            """,
-            (time.time(), json.dumps(result_dict), reference),
-        )
-        conn.commit()
-
-
-def db_mark_failed(reference: str, code: str, message: str, retryable: bool):
-    error_obj = {"code": code, "message": message, "retryable": retryable}
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            UPDATE extraction_jobs
-            SET status = 'failed', completed_at = ?, error_json = ?, file_path = NULL
-            WHERE reference = ?
-            """,
-            (time.time(), json.dumps(error_obj), reference),
-        )
-        conn.commit()
-
-
-def db_delete_job(reference: str) -> Optional[Dict[str, Any]]:
-    job = db_get_by_reference(reference)
-    if job:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute("DELETE FROM extraction_jobs WHERE reference = ?", (reference,))
-            conn.commit()
-    return job
-
-
-def db_get_health_metrics() -> Tuple[int, Optional[int]]:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            """
-            SELECT COUNT(*) as depth, MIN(received_at) as oldest
-            FROM extraction_jobs
-            WHERE status = 'queued'
-            """
-        ).fetchone()
-        depth = row["depth"] if row else 0
-        oldest_str = row["oldest"] if row else None
-        oldest_age = None
-        if oldest_str and depth > 0:
-            oldest_dt = datetime.datetime.fromisoformat(oldest_str.replace("Z", "+00:00"))
-            now_dt = datetime.datetime.now(datetime.timezone.utc)
-            oldest_age = max(0, int((now_dt - oldest_dt).total_seconds()))
-        return depth, oldest_age
-
-
-def db_cleanup_expired_jobs():
-    """REQ-API-08 & REQ-NF-03: Purge results older than 7 days."""
-    cutoff = time.time() - (RETENTION_DAYS * 86400)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "DELETE FROM extraction_jobs WHERE completed_at IS NOT NULL AND completed_at < ?",
-            (cutoff,),
-        )
-        conn.commit()
 
 
 # ==========================================================
@@ -1075,6 +912,8 @@ async def background_worker_loop():
                 result_dict = await asyncio.to_thread(
                     run_llm_extraction, file_bytes, file_ext
                 )
+                outcome = save_agreement(job["file_sha256"], result_dict)
+                logger.info("Storage reference=%s status=%s", ref, outcome["status"])
                 db_mark_completed(ref, result_dict)
                 logger.info(
                     "Completed job reference=%s processing_ms=%d",
@@ -1113,6 +952,7 @@ async def background_worker_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    init_agreements_db()
     worker_task = asyncio.create_task(background_worker_loop())
     yield
     worker_task.cancel()
@@ -1322,6 +1162,11 @@ async def delete_extraction(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@app.get("/v1/agreements", tags=["Saved Agreements"])
+async def get_agreements(limit: int = 100, offset: int = 0, _api_key: str = Depends(verify_api_key)):
+    return {"agreements": list_agreements(max(1, min(limit, 500)), max(0, offset))}
+
+
 @app.get("/v1/health", status_code=status.HTTP_200_OK, tags=["AMP v1 Contract"])
 async def get_health():
     """
@@ -1354,7 +1199,10 @@ def home():
 
 
 @app.post("/extract", tags=["Legacy / Dev"])
-async def extract_agreement_sync(file: UploadFile = File(...)):
+async def extract_agreement_sync(
+    file: UploadFile = File(...),
+    _api_key: str = Depends(verify_api_key),
+):
     """
     Synchronous endpoint for direct developer testing in Swagger UI.
     Uses the exact same upgraded extraction and post-processing pipeline as /v1/extractions.
@@ -1363,6 +1211,7 @@ async def extract_agreement_sync(file: UploadFile = File(...)):
     ext = validate_upload_file(file, file_bytes)
     try:
         result = await asyncio.to_thread(run_llm_extraction, file_bytes, ext)
+        result["storage"] = save_agreement(hashlib.sha256(file_bytes).hexdigest(), result)
         return result
     except DocumentParseError as dpe:
         raise HTTPException(status_code=400, detail={"code": dpe.code, "message": dpe.message})
